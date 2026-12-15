@@ -81,7 +81,7 @@ Rules:
 
 def generate_business_brief(client: genai.Client, business_name: str) -> str:
   response = client.models.generate_content(
-      model="gemini-2.5-flash",
+      model="gemini-3.5-flash",
       contents=build_research_prompt(business_name),
       config=types.GenerateContentConfig(
           tools=[{"google_search": {}}],
