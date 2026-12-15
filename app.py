@@ -1,5 +1,9 @@
+import json
 import os
 import sys
+import urllib.parse
+import urllib.request
+from duckduckgo_search import DDGS
 from google import genai
 from google.genai import types
 
@@ -7,21 +11,15 @@ from google.genai import types
 def get_api_key() -> str:
   api_key = os.environ.get("GEMINI_API_KEY", "").strip()
   if not api_key:
-    raise ValueError(
-        "GEMINI_API_KEY environment variable missing. Please set it in your"
-        " environment or GitHub Secrets."
-    )
+    raise ValueError("GEMINI_API_KEY environment variable missing.")
   return api_key
 
 
 def get_business_name() -> str:
-  # 1. Command line argument kudutha adha eduthukum (GitHub Actions / CLI)
   if len(sys.argv) > 1:
     cli_name = " ".join(sys.argv[1:]).strip()
     if cli_name:
       return cli_name
-
-  # 2. Interactive-a user kitta kekkum (EOFError / empty input na default fallback)
   try:
     typed_name = input("Enter any business name: ").strip()
     return typed_name if typed_name else "Wakefit"
@@ -29,36 +27,69 @@ def get_business_name() -> str:
     return "Wakefit"
 
 
-def extract_grounding_links(response) -> list[str]:
-  links = []
+def search_public_sources(business_name: str) -> tuple[str, list[str]]:
+  snippets = []
+  citations = []
+
+  # 1. Free Web Search via DuckDuckGo
   try:
-    candidates = getattr(response, "candidates", None) or []
-    for candidate in candidates:
-      metadata = getattr(candidate, "grounding_metadata", None)
-      chunks = getattr(metadata, "grounding_chunks", None) or []
-      for chunk in chunks:
-        web = getattr(chunk, "web", None)
-        uri = getattr(web, "uri", None) if web else None
-        if uri:
-          title = getattr(web, "title", None) or "Public Source"
-          item = f"- [{title}]({uri})"
-          if item not in links:
-            links.append(item)
+    queries = [
+        f"{business_name} company products customers",
+        f"{business_name} official website social media",
+    ]
+    with DDGS() as ddgs:
+      for q in queries:
+        for r in ddgs.text(q, max_results=3):
+          title = r.get("title", "Web Source")
+          href = r.get("href", "")
+          body = r.get("body", "")
+          if href and body:
+            snippets.append(f"Source: {title} ({href})\nInfo: {body}")
+            link = f"- [{title}]({href})"
+            if link not in citations:
+              citations.append(link)
+  except Exception as e:
+    snippets.append(f"[Search notice: Web search partially limited - {e}]")
+
+  # 2. Free Public Wikipedia API fallback/supplement
+  try:
+    encoded = urllib.parse.quote(business_name)
+    url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+      data = json.loads(resp.read().decode("utf-8"))
+      extract = data.get("extract", "")
+      page_url = data.get("content_urls", {}).get("desktop", {}).get("page", "")
+      if extract:
+        snippets.append(f"Source: Wikipedia ({page_url})\nInfo: {extract}")
+        if page_url:
+          citations.append(f"- [Wikipedia: {business_name}]({page_url})")
   except Exception:
     pass
-  return links
+
+  combined_notes = (
+      "\n\n".join(snippets)
+      if snippets
+      else "No public search snippets retrieved."
+  )
+  return combined_notes, citations
 
 
-def build_research_prompt(business_name: str) -> str:
-  return f"""
-You are a Business Research Agent. Search public sources and write a concise, cited 1-page business brief for: "{business_name}".
+def generate_business_brief(
+    client: genai.Client, business_name: str, public_notes: str, citations: list[str]
+) -> str:
+  prompt = f"""
+You are a Business Research Agent. Using ONLY the public source snippets below, write a concise, cited 1-page business brief for: "{business_name}".
 
-Use these exact Markdown sections:
+Public Source Snippets:
+{public_notes}
+
+Format cleanly in Markdown with these exact 6 sections:
 ## 1. What They Sell
 (Core products, services, and value proposition)
 
 ## 2. Target Customers
-(Primary customer segments, B2B/B2C focus, and buyer profile)
+(Primary customer segments and buyer profile)
 
 ## 3. Online Presence
 (Website, social media, apps/marketplaces, or public footprint)
@@ -70,43 +101,24 @@ Use these exact Markdown sections:
 (List the public sources/URLs referenced)
 
 ## 6. Unverified Points
-(Flag claims, exact private metrics like current monthly revenue/margins, or unconfirmed details with [UNVERIFIED])
+(Explicitly list any claims, exact private metrics like current monthly revenue/profit, or details NOT confirmed in the snippets above, prefixed with [UNVERIFIED])
 
 Rules:
-- Keep the brief concise (~1 page / around 350–500 words).
-- Rely only on verifiable public information; never fabricate URLs, funding numbers, or private stats.
-- Include at least 2–3 specific items marked with [UNVERIFIED] in Section 6 whenever details are not publicly confirmed.
+- Keep it concise (~1 page / 350–500 words).
+- Never invent URLs, funding figures, or private metrics.
+- Always include at least 2–3 specific items marked with [UNVERIFIED] in Section 6.
 """.strip()
 
-
-def generate_business_brief(client: genai.Client, business_name: str) -> str:
   response = client.models.generate_content(
-      model="gemini-3.5-flash",
-      contents=build_research_prompt(business_name),
-      config=types.GenerateContentConfig(
-          tools=[{"google_search": {}}],
-          temperature=0.2,
-      ),
+      model="gemini-3.5-flash-lite",
+      contents=prompt,
+      config=types.GenerateContentConfig(temperature=0.2),
   )
 
   brief = (response.text or "").strip()
-  if not brief:
-    raise RuntimeError("Model returned an empty response.")
-
-  grounding_links = extract_grounding_links(response)
-  if grounding_links:
-    brief += "\n\n### Grounding Source Links\n" + "\n".join(grounding_links)
-
+  if citations:
+    brief += "\n\n### Retrieved Public Links\n" + "\n".join(citations)
   return brief
-
-
-def save_brief_to_file(
-    business_name: str, brief: str, filename: str = "brief.md"
-) -> str:
-  content = f"# 1-Page Business Brief: {business_name}\n\n{brief}\n"
-  with open(filename, "w", encoding="utf-8") as f:
-    f.write(content)
-  return filename
 
 
 def main() -> None:
@@ -114,15 +126,19 @@ def main() -> None:
   business_name = get_business_name()
   client = genai.Client(api_key=api_key)
 
-  print(f"Researching '{business_name}'...\n")
-  brief = generate_business_brief(client, business_name)
+  print(f"Searching public sources for '{business_name}'...")
+  notes, citations = search_public_sources(business_name)
+
+  print("Generating 1-page cited brief...")
+  brief = generate_business_brief(client, business_name, notes, citations)
 
   print("=" * 50)
   print(brief)
   print("=" * 50)
 
-  saved_path = save_brief_to_file(business_name, brief)
-  print(f"\nSaved brief to '{saved_path}'")
+  with open("brief.md", "w", encoding="utf-8") as f:
+    f.write(f"# 1-Page Business Brief: {business_name}\n\n{brief}\n")
+  print("\nSaved brief to 'brief.md'")
 
 
 if __name__ == "__main__":
