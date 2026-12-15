@@ -1,0 +1,40 @@
+name: Run Business Research Agent
+
+on:
+  workflow_dispatch:
+    inputs:
+      company_name:
+        description: 'Enter any business name to research'
+        required: true
+        default: 'Wakefit'
+
+permissions:
+  contents: write
+
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Business Research Agent
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python app.py "${{ github.event.inputs.company_name }}"
+
+      - name: Save generated brief to repository
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add brief.md
+          git commit -m "Update business brief for ${{ github.event.inputs.company_name }}" || exit 0
+          git push
