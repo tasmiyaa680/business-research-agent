@@ -1,9 +1,10 @@
 import json
 import os
 import sys
+import time
 import urllib.parse
 import urllib.request
-from duckduckgo_search import DDGS
+from ddgs import DDGS
 from google import genai
 from google.genai import types
 
@@ -31,7 +32,6 @@ def search_public_sources(business_name: str) -> tuple[str, list[str]]:
   snippets = []
   citations = []
 
-  # 1. Free Web Search via DuckDuckGo
   try:
     queries = [
         f"{business_name} company products customers",
@@ -51,7 +51,6 @@ def search_public_sources(business_name: str) -> tuple[str, list[str]]:
   except Exception as e:
     snippets.append(f"[Search notice: Web search partially limited - {e}]")
 
-  # 2. Free Public Wikipedia API fallback/supplement
   try:
     encoded = urllib.parse.quote(business_name)
     url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}"
@@ -109,16 +108,33 @@ Rules:
 - Always include at least 2–3 specific items marked with [UNVERIFIED] in Section 6.
 """.strip()
 
-  response = client.models.generate_content(
-      model="gemini-3.5-flash-lite",
-      contents=prompt,
-      config=types.GenerateContentConfig(temperature=0.2),
-  )
+  # Primary + fallback models to handle 503 high demand spikes automatically
+  models_to_try = [
+      "gemini-3.5-flash-lite",
+      "gemini-3.5-flash",
+      "gemini-2.0-flash",
+  ]
 
-  brief = (response.text or "").strip()
-  if citations:
-    brief += "\n\n### Retrieved Public Links\n" + "\n".join(citations)
-  return brief
+  last_error = None
+  for model_name in models_to_try:
+    for attempt in range(2):
+      try:
+        response = client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=0.2),
+        )
+        brief = (response.text or "").strip()
+        if brief:
+          if citations:
+            brief += "\n\n### Retrieved Public Links\n" + "\n".join(citations)
+          return brief
+      except Exception as e:
+        last_error = e
+        print(f"Model {model_name} attempt {attempt + 1} failed: {e}")
+        time.sleep(5)
+
+  raise RuntimeError(f"All model attempts failed. Last error: {last_error}")
 
 
 def main() -> None:
